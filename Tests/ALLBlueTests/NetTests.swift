@@ -1,3 +1,4 @@
+import CALLBlue
 import Foundation
 import XCTest
 @testable import ALLBlue
@@ -74,6 +75,40 @@ private func first(_ stream: AsyncThrowingStream<ALLBlueDevice, Error>) async th
 }
 
 final class NetTests: XCTestCase, @unchecked Sendable {
+    func testCancellationPrecedesRadioAccess() async throws {
+        let token = WifiConnectCancellation()
+        token.cancelConnect()
+        do {
+            let session = try await WifiHotspot.connect(.init(ssid: .exact("example"), timeout: 30), cancellation: token)
+            try session.close()
+            XCTFail("Expected cancelled association")
+        } catch let error as ALLBlueError { XCTAssertEqual(error.code, .cancelled) }
+    }
+
+    func testWireStatusesAndUnsupportedJoin() async throws {
+        for (status, code): (Int32, ALLBlueError.Code) in [(-11, .cancelled), (-4, .timeout), (-5, .disconnected)] {
+            XCTAssertThrowsError(try check(allblue_status_t(rawValue: status))) {
+                XCTAssertEqual(($0 as? ALLBlueError)?.code, code)
+            }
+        }
+        XCTAssertEqual(WifiSecurity(rawValue: 3), .unsupported)
+        do {
+            _ = try await WifiHotspot.connect(.init(ssid: .exact("example"), security: .unsupported))
+            XCTFail("Expected unsupported security")
+        } catch let error as ALLBlueError { XCTAssertEqual(error.code, .unsupported) }
+    }
+
+    func testCancelledTaskJoiningHotspot() async throws {
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await WifiHotspot.connect(.init(ssid: .exact("example")))
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Expected task cancellation")
+        } catch is CancellationError {}
+    }
+
     func testTcpDuplex() async throws {
         let peer = try Peer(stream)
         let channel = try await ALLBlue.open(TcpEndpoint(host: local, port: peer.port))
@@ -106,6 +141,10 @@ final class NetTests: XCTestCase, @unchecked Sendable {
         for bytes in frames {
             let frame = await packets.next()
             XCTAssertEqual(frame?.data, bytes)
+            XCTAssertEqual(frame?.kind, .data)
+            XCTAssertEqual(frame?.remoteIp, local)
+            XCTAssertEqual(frame?.remotePort, peer.port)
+            XCTAssertEqual(frame?.source, "\(local):\(peer.port)")
         }
     }
 

@@ -12,9 +12,12 @@ extension NSLock {
 let ioQueue = DispatchQueue(label: "io.allblue.channel", attributes: .concurrent)
 
 func offload<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
-    try await withCheckedThrowingContinuation { continuation in
-        ioQueue.async { continuation.resume(with: Result(catching: body)) }
+    try Task.checkCancellation()
+    let result = await withCheckedContinuation { continuation in
+        ioQueue.async { continuation.resume(returning: Result(catching: body)) }
     }
+    try Task.checkCancellation()
+    return try result.get()
 }
 
 // Operations retain this owner through their last native call. Close may
@@ -60,7 +63,11 @@ final class HandleSlot: @unchecked Sendable {
 
 final class CallbackBox<Value: Sendable>: Sendable {
     let receive: @Sendable (Value) -> Void
-    init(_ receive: @escaping @Sendable (Value) -> Void) { self.receive = receive }
+    let complete: @Sendable () -> Void
+    init(complete: @escaping @Sendable () -> Void = {}, _ receive: @escaping @Sendable (Value) -> Void) {
+        self.complete = complete
+        self.receive = receive
+    }
 }
 
 // Only registration and dictionary access run under this lock. Unwatch and
