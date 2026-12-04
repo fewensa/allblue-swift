@@ -2,8 +2,8 @@
 import PackageDescription
 
 let binaries: [Target] = [
-    .binaryTarget(name: "ALLBlue", url: "https://github.com/fewensa/allblue/releases/download/v0.2.4/allblue-v0.2.4-apple-universal.xcframework.zip", checksum: "0b3dc74784ad8c4d99ada5140da1a4702b605a3c8493b4d756d5ba9f02f32127"),
-    .binaryTarget(name: "ALLBlueHid", url: "https://github.com/fewensa/allblue/releases/download/v0.2.4/allblue-hid-v0.2.4-apple-universal.xcframework.zip", checksum: "1dbb52822a40d021ec463b77d577144c9a7ca0bc248cd059341c81181641b416"),
+    .binaryTarget(name: "ALLBlue", url: "https://github.com/fewensa/allblue/releases/download/v0.2.5/allblue-v0.2.5-apple-universal.xcframework.zip", checksum: "7f51f09c14815a124dc3004dd9a364412bf0f08af354d293796d9e4f483a9bbd"),
+    .binaryTarget(name: "ALLBlueHid", url: "https://github.com/fewensa/allblue/releases/download/v0.2.5/allblue-hid-v0.2.5-apple-universal.xcframework.zip", checksum: "880de834d29c4a472e16a99d207ad706cfa605336e74771e4f745e1cbee6635f"),
 ]
 
 func targets(_ name: String) -> [Target] {
