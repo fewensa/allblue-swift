@@ -32,6 +32,26 @@ HID report I/O uses the standalone companion.
 
 ---
 
+## Bounded open
+
+```swift
+let retry = OpenRetry(maxAttempts: 2, delay: 0.3, timeout: 8)
+let channel = try await ALLBlue.open(endpoint, retry: retry)
+defer { channel.close() }
+```
+
+Durations are seconds. The timeout covers preparation and retry waits. Pass `interactive: true` to allow a user-driven access request.
+
+## Discovery activity
+
+```swift
+for try await active in ALLBlue.watchDiscoveryState(transport: .net) {
+    showDiscovering(active)
+}
+```
+
+The first value is the current state. Cancel the observing task to end a pending read. Use `try ALLBlue.isDiscovering()` for an aggregate snapshot.
+
 ## `ALLBlueHid` Products
 
 | Marine Codename | Hardware Bus | SwiftPM Product | Native OS Drivers |
@@ -139,6 +159,27 @@ func printOverBle(payload: Data) async throws {
 }
 ```
 
+### BLE adapter, profile and GATT reads
+
+```swift
+let state = try await ALLBlueBle.adapterState()
+for try await state in ALLBlueBle.watchAdapterState() {
+    showAdapter(state)
+    break
+}
+
+let channel = try await ALLBlue.open(.ble(deviceId: deviceId, preferredMtu: 247))
+defer { channel.close() }
+if let ble = channel as? ALLBlueBleChannel {
+    let selected = try await ble.profileInfo()
+    let limits = try await ble.mtu()
+    let status = try await ble.readCharacteristic("ff04", serviceUuid: "ff00")
+    print(selected.writeUuid, limits.effectivePayload, status)
+}
+```
+
+Discovery exposes the advertised local name, observed address, signed TX power, ordered manufacturer records and service data on `BleDetail`. Observe payload limit changes with `ble.watchMtu()`. BLE endpoints accept ordered `profileCandidates`, `interChunkDelay` and `writeStallTimeout` in seconds, and opt-in `ivtFallbackOnCreditTimeout`.
+
 ### Custom BLE Flow Control, Apple MFi, macOS USB, and Serial
 
 ```swift
@@ -227,9 +268,11 @@ func readHidScanner() async throws {
   - `ALLBlue.open(_ endpoint: ALLBlueEndpoint) async throws -> ALLBlueChannel`
   - `ALLBlue.devices(transport: Transport = .all, filter: (@Sendable (ALLBlueDevice) -> Bool)? = nil) async throws -> [ALLBlueDevice]`
   - `ALLBlue.discover(transport: Transport = .all, filter: (@Sendable (ALLBlueDevice) -> Bool)? = nil) -> AsyncThrowingStream<ALLBlueDevice, Error>`
-- **`ALLBlueChannel` (11 Unified Members)**:
-  - `state: ConnectionState` · `maxPacketSize: Int`
+- **`ALLBlueChannel`**:
+  - `state: ConnectionState` · `maxPacketSize: Int` · `disconnectReason: DisconnectReason?`
   - `write(_ data: Data, mode: WriteMode = .default) async throws`
+  - `writeReport(_ data: Data, mode: WriteMode = .default, withResponse: Bool? = nil, characteristicUuid: String? = nil, onSubmitted: (@Sendable () -> Void)? = nil) async throws -> WriteReport`
+  - `cancelWrites() throws` cuts off writes already admitted on this channel.
   - `read(maxBytes: Int = 4096, timeout: TimeInterval = 2) async throws -> Data`
   - `readExact(length: Int, timeout: TimeInterval = 2) async throws -> Data`
   - `tryRead(maxBytes: Int = 4096) throws -> Data` · `clearReadBuffer() throws`
@@ -239,12 +282,31 @@ func readHidScanner() async throws {
   - `close()` (idempotent; also invoked automatically in `deinit`)
 - **Errors**: `ALLBlueError` (`LocalizedError`, `Sendable`) with `code: ALLBlueError.Code` (`.invalidArgument`, `.notFound`, `.permission`, `.timeout`, `.disconnected`, `.packetTooBig`, `.unsupported`, `.busy`, `.io`, `.internalError`) and `message: String`.
 
+The first terminal cause is available when the state stream yields `.disconnected`.
+The data and packet streams finish on disconnect. The packet stream retains the
+latest 256 packets when the consumer falls behind.
+`writeReport` preserves confirmed progress and an operational error together.
+`submittedUnknownBytes` is nil if the backend cannot measure that count.
+`onSubmitted` fires before return when the backend observes handoff of the full payload.
+
+Open an existing caller-managed connection with
+`try await ALLBlue.open(CustomEndpoint(driver: driver))`. The driver supplies
+I/O and receives one attachment-specific sink for inbound events.
+`framing: .datagram` preserves datagram boundaries. A driver implementing
+`CustomGatt` returns the usual `ALLBlueBleChannel` with typed GATT methods.
+
+Channel close detaches a borrowed driver and leaves its connection with its owner.
+`ownership: .transferred` requires `TransferableCustomDriver` and accepts ownership
+when attach starts. ALLBlue detaches a failed or late attachment and closes a
+transferred driver after it settles. A custom attachment is attempted once.
+
 ### `ALLBlueHid` (`ALLBlueHidDevice`)
 
 - `ALLBlueHidDevice.devices(filter:) async throws -> [ALLBlueHidInfo]`
 - `ALLBlueHidDevice.discover(filter:) -> AsyncThrowingStream<ALLBlueHidInfo, Error>`
 - `ALLBlueHidDevice.open(_ info: ALLBlueHidInfo) async throws -> ALLBlueHidDevice`
 - `writeOutputReport(reportId: UInt8, data: Data) async throws` · `readInputReport(maxBytes: Int = 4096, timeout: TimeInterval = 2) async throws -> HidInputReport`
+- `writeReport(reportId: UInt8, data: Data, onSubmitted: (@Sendable () -> Void)? = nil) async throws -> HidWriteReport` · `cancelWrites() throws`
 - `sendFeatureReport(reportId: UInt8, data: Data) async throws` · `getFeatureReport(reportId: UInt8, maxBytes: Int = 4096) async throws -> Data`
 - `watchInputReports(queueCapacity: Int = 256) -> AsyncThrowingStream<HidInputReport, Error>` · `clearReadBuffer() throws` · `close()`
 
@@ -263,3 +325,101 @@ On Apple platforms, `allblue-swift` downloads SHA-256 verified 5-slice `XCFramew
 ## License
 
 Released under the [MIT License](https://github.com/fewensa/allblue/blob/main/LICENSE).
+
+For TCP, `channel.netInfo` retains the socket’s observed local and remote IP,
+port, and IPv6 scope after close. Missing fields are nil. Other channels have
+a nil snapshot.
+
+### Bounded HID open
+
+Use `ALLBlueHidDevice.open(info, retry: HidOpenRetry(maxAttempts: 2, delay: 0.1, timeout: 2))`
+for a bounded open. The timeout covers device lookup, attempts, and delays.
+Task cancellation wakes a pending controlled open. Omit `retry` for one attempt.
+
+### HID discovery activity
+
+The standalone HID stream yields the current state first. Cancellation wakes a task waiting for the next change.
+
+```swift
+let active = try ALLBlueHidDevice.isDiscovering()
+for try await state in ALLBlueHidDevice.watchDiscoveryState() {
+    updateIndicator(state)
+}
+```
+
+### Classic accessory preparation
+
+On iOS, call the picker from a task while the UI loop is running. Register the observer before querying the initial device list. The picker, the refreshed snapshot, and the app's selection are separate steps. macOS supports the observer and returns `.unsupported` for the picker. Linux returns `.unsupported` for both.
+
+```swift
+let watcher = try ALLBlueClassic.watchAccessories()
+let updates = Task {
+    for try await event in watcher { updateAccessoryList(event) }
+}
+defer {
+    watcher.stop()
+    updates.cancel()
+}
+try await ALLBlueClassic.showAccessoryPicker()
+let devices = try await ALLBlue.devices(transport: .classic)
+guard let selected = devices.first(where: { $0.id == selectedID }) else { return }
+let channel = try await ALLBlue.open(.classic(deviceId: selected.id, mfiProtocol: declaredProtocol))
+defer { channel.close() }
+try await channel.write(payload)
+```
+
+Declare the protocol in `UISupportedExternalAccessoryProtocols` for the host app. Configure a direct RFCOMM endpoint with its own `rfcommChannel`.
+
+### Check and request access
+
+```swift
+let request = AccessRequest.open(endpoint)
+let passive = try await ALLBlue.accessStatus(request)
+showStatus(passive.status)
+
+// In the user's Authorize action.
+let prepared = try await ALLBlue.requestAccess(request)
+if prepared.status == .ready, let target = prepared.endpoint {
+    let channel = try await ALLBlue.open(target, interactive: false)
+    defer { channel.close() }
+    try await channel.write(payload)
+}
+```
+
+Use `.discover(transport)` for scan access and `.select(template)` for first-time selection. If the result is `.requiresOperation`, call `open(_:interactive:)` or `discover(transport:interactive:)` with interaction enabled on the user's next action.
+
+### Scoped Classic pairing
+
+`AccessRequest.pair(endpoint)` uses the host-default flow. An optional async
+handler is supported by IOBluetooth on macOS and BlueZ on Linux. iOS MFi uses
+the [ExternalAccessory picker](#classic-accessory-preparation) and returns
+`.unsupported` for app-supplied pairing handlers.
+
+```swift
+let endpoint = ALLBlueEndpoint.classic(deviceId: selectedId)
+let request = AccessRequest.pair(endpoint, handler: { prompt in
+    switch prompt.kind {
+    case .requestPin:
+        guard let pin = await ui.requestPin(for: prompt.deviceId) else { return .cancel }
+        return .pin(pin)
+    case .confirm:
+        return await ui.confirm(prompt.passkey, for: prompt.deviceId) ? .accept : .reject
+    case .displayPin:
+        await ui.showPin(prompt.displayPin, for: prompt.deviceId)
+        return .accept
+    }
+})
+let status = try await ALLBlue.accessStatus(request)
+await ui.showPairingStatus(status.status)
+
+// In the user's Pair action.
+let paired = try await ALLBlue.requestAccess(request, timeout: 30)
+if paired.status == .ready, let target = paired.endpoint {
+    let channel = try await ALLBlue.open(target, interactive: false)
+    defer { channel.close() }
+    try await channel.write(payload)
+}
+```
+
+Use actor isolation for UI work. A handler task is cancelled when a prompt
+ends. Replies after the operation's deadline are discarded.

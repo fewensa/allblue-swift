@@ -1,7 +1,8 @@
 import CALLBlue
 import Foundation
 
-public final class ALLBlueChannel: @unchecked Sendable {
+public class ALLBlueChannel: @unchecked Sendable {
+    public let netInfo: NetInfo?
     let native: HandleSlot
     let subscriptions = Subscriptions()
     private let lock = NSLock()
@@ -11,42 +12,37 @@ public final class ALLBlueChannel: @unchecked Sendable {
     private var retired: [Unmanaged<FlowBox>] = []
     private var replacing = false
     private var closed = false
+    private var terminalReason: DisconnectReason?
 
-    init(_ pointer: OpaquePointer, parser: Unmanaged<FlowBox>? = nil) {
+    init(_ pointer: OpaquePointer, parser: Unmanaged<FlowBox>? = nil, netInfo: NetInfo? = nil) {
+        self.netInfo = netInfo
         native = HandleSlot(pointer)
         self.parser = parser
     }
 
     public var state: ConnectionState {
-        (try? native.use { ConnectionState(rawValue: allblue_channel_state($0)) }) ?? .disconnected
+        native.inspect { ConnectionState(rawValue: allblue_channel_state($0)) ?? .disconnected } ?? .disconnected
+    }
+
+    public var disconnectReason: DisconnectReason? {
+        if let observed = native.inspect(readDisconnectReason) ?? nil { return observed }
+        return lock.whileLocked { terminalReason }
     }
 
     public var maxPacketSize: Int { (try? native.use { allblue_channel_max_packet_size($0) }) ?? 0 }
 
     public func write(_ data: Data, mode: WriteMode = .default) async throws {
-        try await offload { [self] in
-            try data.withUnsafeBytes { bytes in
-                try native.use { pointer in
-                    try check(allblue_channel_write(pointer, bytes.bindMemory(to: UInt8.self).baseAddress,
-                                                    bytes.count, mode.rawValue))
-                }
-            }
-        }
+        let ticket = try prepareWrite()
+        let report = try await offload { try ticket.execute(data, mode: mode) }
+        if let error = report.error { throw error }
     }
 
     public func write(_ data: Data, withResponse: Bool?, characteristicUuid: String? = nil,
                       mode: WriteMode = .default) async throws {
-        try await offload { [self] in
-            let strings = Strings()
-            defer { withExtendedLifetime(strings) {} }
-            let uuid = try strings.copy(characteristicUuid)
-            try native.use { channel in
-                try data.withUnsafeBytes { bytes in
-                    try check(allblue_ble_write_characteristic(channel, uuid, withResponse.map { $0 ? 1 : 0 } ?? -1,
-                        mode.rawValue, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count))
-                }
-            }
-        }
+        let ticket = try prepareWrite()
+        let target = BleWriteTarget(withResponse: withResponse, characteristicUuid: characteristicUuid)
+        let report = try await offload { try ticket.execute(data, mode: mode, target: target) }
+        if let error = report.error { throw error }
     }
 
     public func checkTerminalError() throws {
@@ -127,6 +123,9 @@ public final class ALLBlueChannel: @unchecked Sendable {
 
     private func closeNative(_ handle: NativeHandle, releasing boxes: [Unmanaged<FlowBox>]) {
         _ = allblue_channel_close(handle.pointer)
+        if let reason = readDisconnectReason(handle.pointer) {
+            lock.whileLocked { terminalReason = reason }
+        }
         if FlowBox.inCallback {
             // An external close waits for every parser, including this one.
             ioQueue.async {
@@ -155,7 +154,7 @@ public final class ALLBlueChannel: @unchecked Sendable {
     deinit { close() }
 }
 
-private func readBuffer(_ capacity: Int,
+func readBuffer(_ capacity: Int,
                         _ read: (UnsafeMutablePointer<UInt8>?, inout Int) -> allblue_status_t) throws -> Data {
     guard capacity >= 0 else { throw ALLBlueError.invalid("Negative buffer length") }
     var data = Data(count: capacity)

@@ -43,6 +43,32 @@ private final class Driver: @unchecked Sendable {
 }
 
 final class HidTests: XCTestCase, @unchecked Sendable {
+    func testBoundedOpenPreservesTerminalErrorsAndTaskCancellation() async throws {
+        let missing = "allblue-missing-\(UUID())".withCString { id in
+            var raw = allblue_hid_info_t()
+            raw.id = id
+            raw.path = id
+            return ALLBlueHidInfo(raw)!
+        }
+        let retry = HidOpenRetry(maxAttempts: 2, delay: 0.1, timeout: 1)
+        do {
+            _ = try await ALLBlueHidDevice.open(missing, retry: retry)
+            XCTFail("Unexpected HID device")
+        } catch let error as ALLBlueHidError { XCTAssertEqual(error.code, .notFound) }
+        do {
+            _ = try await ALLBlueHidDevice.open(missing, retry: .init(maxAttempts: 0, delay: 0, timeout: 1))
+            XCTFail("Accepted zero attempts")
+        } catch let error as ALLBlueHidError { XCTAssertEqual(error.code, .invalidArgument) }
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await ALLBlueHidDevice.open(missing, retry: retry)
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Opened after cancellation")
+        } catch is CancellationError {}
+    }
+
     func testReportIdsAndIndependentInput() async throws {
         let device = try Driver().open()
         defer { device.close() }
@@ -97,6 +123,32 @@ final class HidTests: XCTestCase, @unchecked Sendable {
             _ = try await read.value
             XCTFail("Read survived disconnect")
         } catch let error as ALLBlueHidError { XCTAssertEqual(error.code, .disconnected) }
+    }
+
+    func testOutputReportsCarryIDAndRetainCutoffWithoutAffectingOtherReports() async throws {
+        let device = try Driver().open()
+        defer { device.close() }
+        let data = Data([4, 5, 6])
+        let ticket = try device.prepareOutput()
+        try device.cancelWrites()
+        let old = try ticket.execute(reportId: 7, data: data)
+        XCTAssertEqual(old.reportId, 7)
+        XCTAssertEqual(old.outcome, .cancelled)
+        XCTAssertEqual(old.error?.code, .cancelled)
+        XCTAssertEqual(old.confirmedBytes, 0)
+        XCTAssertEqual(old.unsubmittedBytes, data.count)
+
+        let fresh = try await device.writeReport(reportId: 4, data: data) { XCTFail("Opaque driver reported submission") }
+        XCTAssertEqual(fresh.reportId, 4)
+        XCTAssertEqual(fresh.outcome, .success)
+        XCTAssertEqual(fresh.confirmedBytes, data.count)
+        XCTAssertEqual(fresh.confirmation, .driverAccepted)
+        XCTAssertFalse(fresh.observesSubmission)
+        try await device.sendFeatureReport(reportId: 9, data: data)
+        let input = try await device.readInputReport()
+        let feature = try await device.getFeatureReport(reportId: 9)
+        XCTAssertEqual(input, HidInputReport(reportId: 4, data: data))
+        XCTAssertEqual(feature, data)
     }
 }
 

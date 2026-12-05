@@ -45,10 +45,10 @@ private final class Scan: @unchecked Sendable {
     }
 }
 
-func discovery(_ transport: Transport, _ filter: (@Sendable (ALLBlueDevice) -> Bool)?)
+func discovery(_ transport: Transport, _ filter: (@Sendable (ALLBlueDevice) -> Bool)?, interactive: Bool = false)
     -> AsyncThrowingStream<ALLBlueDevice, Error> {
     discovery(filter) { context, pointer in
-        try check(allblue_discover(transport.rawValue, nil, { raw, context in
+        try check(allblue_discover_with_options(transport.rawValue, interactive ? 1 : 0, nil, { raw, context in
             guard let raw, let value = ALLBlueDevice(raw.pointee) else { return }
             Unmanaged<CallbackBox<ALLBlueDevice>>.fromOpaque(context!).takeUnretainedValue().receive(value)
         }, context, &pointer))
@@ -56,13 +56,15 @@ func discovery(_ transport: Transport, _ filter: (@Sendable (ALLBlueDevice) -> B
 }
 
 func discovery(_ filter: (@Sendable (ALLBlueDevice) -> Bool)?,
+               filterInBackend: Bool = false,
                start: @escaping @Sendable (UnsafeMutableRawPointer, inout OpaquePointer?) throws -> Void)
     -> AsyncThrowingStream<ALLBlueDevice, Error> {
     AsyncThrowingStream { sink in
         let scan = Scan()
         scan.queue.async {
-            let box = CallbackBox<ALLBlueDevice>(complete: { sink.finish() }) { value in
-                if filter?(value) != false { sink.yield(value) }
+            let box = CallbackBox<ALLBlueDevice>(complete: { sink.finish() },
+                    accept: { filter?($0) != false }, fail: { sink.finish(throwing: $0) }) { value in
+                if filterInBackend || filter?(value) != false { sink.yield(value) }
             }
             let retained = Unmanaged.passRetained(box)
             scan.retained = retained
